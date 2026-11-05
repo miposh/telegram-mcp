@@ -25,6 +25,11 @@ services:
       - TELEGRAM_API_ID=${TELEGRAM_API_ID}
       - TELEGRAM_API_HASH=${TELEGRAM_API_HASH}
       - TELEGRAM_SESSION_STRING=${TELEGRAM_SESSION_STRING}
+      # File tools (download_media, send_file, ...) work only inside allowed roots.
+      # Remote HTTP clients can't name folders on this server and often don't answer
+      # roots/list, so the server uses its own folder and never asks for theirs.
+      - TELEGRAM_ALLOWED_ROOTS=${TELEGRAM_ALLOWED_ROOTS:-/app/data/media}
+      - TELEGRAM_SERVER_ROOTS_ONLY=${TELEGRAM_SERVER_ROOTS_ONLY:-true}
     # Reached through the cloudflared tunnel only — no host port published.
     expose:
       - "8000"
