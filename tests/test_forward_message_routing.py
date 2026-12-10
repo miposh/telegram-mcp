@@ -48,6 +48,10 @@ class RecordingClient:
 
     async def forward_messages(self, *args, **kwargs):
         self.legacy.append((args, kwargs))
+        ids = args[1]
+        if isinstance(ids, list):
+            return [types.Message(id=i + 1000, peer_id=types.PeerUser(22)) for i in ids]
+        return types.Message(id=ids + 1000, peer_id=types.PeerUser(22))
 
     async def get_messages(self, entity, *, ids):
         self.reads.append(ids)
@@ -72,6 +76,16 @@ async def test_legacy_call_is_unchanged(client):
     assert result == "Message 10 forwarded from source to destination."
     assert client.legacy == [((client.peers["destination"], 10, client.peers["source"]), {})]
     assert client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_batch_forward_passes_silent_to_telethon(client):
+    result = await messages.forward_messages("source", [10, 11], "destination", silent=True)
+
+    assert result == "2 messages forwarded from source to destination."
+    assert client.legacy == [
+        ((client.peers["destination"], [10, 11], client.peers["source"]), {"silent": True})
+    ]
 
 
 @pytest.mark.asyncio
@@ -306,3 +320,100 @@ async def test_native_forward_states_when_no_ids_were_returned(client):
         "Message 10 forwarded from source to destination. "
         "Destination message IDs: not returned by Telegram."
     )
+
+
+# --- forward_messages(send_as=..., drop_author=...) ---------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route",
+    [
+        {"send_as": "sender"},
+        {"drop_author": True},
+        {"send_as": "sender", "drop_author": True, "silent": True},
+    ],
+)
+async def test_batch_forward_routes_sender_and_attribution_natively(client, route):
+    result = await messages.forward_messages("source", [10, 12], "destination", **route)
+    assert result == (
+        "Telegram acknowledged forward requests for 2 IDs from source to destination. "
+        "Destination message IDs: not returned by Telegram."
+    )
+    assert client.legacy == []
+    assert len(client.requests) == 1
+    request = client.requests[0]
+    assert isinstance(request, functions.messages.ForwardMessagesRequest)
+    assert request.from_peer is client.peers["source"]
+    assert request.to_peer is client.peers["destination"]
+    assert request.id == [10, 12]
+    assert request.top_msg_id is None
+    assert request.send_as is (client.peers["sender"] if "send_as" in route else None)
+    assert request.drop_author is route.get("drop_author", False)
+    assert request.silent is route.get("silent", False)
+    assert not request.drop_media_captions
+
+
+@pytest.mark.asyncio
+async def test_batch_forward_keeps_topic_result_with_sender_and_attribution(client):
+    result = await messages.forward_messages(
+        "source", [10, 12], "destination", topic_id=7, send_as="sender", drop_author=True
+    )
+    assert result == (
+        "Telegram acknowledged forward requests for 2 IDs from source to destination (topic 7). "
+        "Destination message IDs: not returned by Telegram."
+    )
+    request = client.requests[0]
+    assert request.top_msg_id == 7
+    assert request.send_as is client.peers["sender"]
+    assert request.drop_author is True
+    assert client.legacy == []
+
+
+@pytest.mark.asyncio
+async def test_batch_forward_reports_request_correlated_destination_ids(client):
+    def updates(request):
+        first, second = request.random_id
+        return [
+            types.UpdateMessageID(id=999, random_id=first ^ second ^ 1),  # unrelated request
+            types.UpdateMessageID(id=701, random_id=second),
+            types.UpdateMessageID(id=700, random_id=first),
+        ]
+
+    client.build_updates = updates
+    result = await messages.forward_messages("source", [10, 12], "destination", drop_author=True)
+    assert result.endswith("Destination message IDs: [700, 701].")
+
+
+@pytest.mark.asyncio
+async def test_batch_sender_resolution_failure_never_falls_back(client):
+    client.resolve_error = ValueError("unknown sender")
+    result = await messages.forward_messages("source", [10], "destination", send_as="sender")
+    assert "error" in result.lower()
+    assert client.requests == client.legacy == []
+
+
+@pytest.mark.asyncio
+async def test_batch_schema_exposes_optional_sender_and_attribution():
+    tools = {tool.name: tool for tool in await runtime.mcp.list_tools()}
+    schema = tools["forward_messages"].inputSchema
+    assert set(schema["required"]) == {"from_chat_id", "message_ids", "to_chat_id"}
+    assert schema["properties"]["send_as"]["default"] is None
+    assert {"type": "null"} in schema["properties"]["send_as"]["anyOf"]
+    assert schema["properties"]["drop_author"]["default"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [errors.SendAsPeerInvalidError(None), errors.ChatAdminRequiredError(None)]
+)
+async def test_batch_api_rejection_never_changes_sender_or_attribution(client, error):
+    client.error = error
+    result = await messages.forward_messages(
+        "source", [10], "destination", send_as="sender", drop_author=True
+    )
+    assert "error" in result.lower()
+    assert len(client.requests) == 1
+    assert client.requests[0].send_as is client.peers["sender"]
+    assert client.requests[0].drop_author is True
+    assert client.legacy == []

@@ -2,9 +2,9 @@
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Union
+from typing import Dict, Optional, Union
 
-from mcp.server.fastmcp import Context, FastMCP, Image
+from mcp.server.fastmcp import Context, Image
 from mcp.types import ToolAnnotations
 from telethon import functions, types
 from telethon.errors.rpcerrorlist import StickersetInvalidError
@@ -314,6 +314,7 @@ async def preview_custom_emoji(
             )
             if path_error:
                 return path_error
+            kept_path.parent.mkdir(parents=True, exist_ok=True)
             kept_path.write_bytes(data)
             saved_path_str = str(kept_path)
 

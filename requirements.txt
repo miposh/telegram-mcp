@@ -1,11 +1,12 @@
 dotenv>=0.9.9
 httpx>=0.28.1
 mcp[cli]>=1.30.0,<2
-pillow>=11.0.0
+pillow>=13.0.0
 pypdf>=4.0.0
 python-dotenv>=1.1.0
 python-json-logger>=3.3.0
 qrcode>=8.2
 starlette>=0.40.0
 telethon>=1.45.0
+typing-extensions>=4.14.1
 uvicorn>=0.30.0

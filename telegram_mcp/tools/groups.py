@@ -5,6 +5,19 @@ from typing import Literal, get_args
 from mcp.server.fastmcp.exceptions import ToolError
 
 from telegram_mcp.runtime import *
+from telegram_mcp.runtime import _is_flood_wait
+
+
+def _participant_record(participant) -> dict:
+    """Format the common fields shown for a group participant."""
+    record = {
+        "id": participant.id,
+        "name": sanitize_name(person_name(participant)),
+    }
+    username = getattr(participant, "username", None)
+    if username:
+        record["username"] = sanitize_name(username)
+    return record
 
 
 @mcp.tool(
@@ -12,6 +25,7 @@ from telegram_mcp.runtime import *
 )
 @with_account(readonly=False)
 @validate_id("user_ids")
+@flood_category("channel_lifecycle")
 async def create_group(
     title: str, user_ids: List[Union[int, str]], account: Optional[str] = None
 ) -> str:
@@ -95,6 +109,7 @@ def _missing_invitee_ids(result) -> List[int]:
 )
 @with_account(readonly=False)
 @validate_id("group_id", "user_ids")
+@flood_category("admin_action")
 async def invite_to_group(
     group_id: Union[int, str], user_ids: List[Union[int, str]], account: Optional[str] = None
 ) -> str:
@@ -121,6 +136,7 @@ async def invite_to_group(
                 return "Error: A requested user could not be found."
 
         try:
+            failures = []
             if isinstance(entity, Channel):
                 # Supergroup or broadcast channel
                 result = await cl(
@@ -144,22 +160,12 @@ async def invite_to_group(
                 else:
                     invited_count = len(users_to_add) - len(missing)
                 already = len(users_to_add) - invited_count - len(missing)
-                msg = (
-                    f"Successfully invited {invited_count} users "
-                    f"to {sanitize_name(entity.title)}"
-                )
-                if already:
-                    msg += f" ({already} already a participant)"
-                if missing:
-                    msg += f" (not added: {', '.join(map(str, missing))})"
-                return msg
             else:
                 # Basic group (telethon Chat): channels.InviteToChannel cannot be used
                 # (it casts to InputChannel and fails). Add each user individually via
                 # messages.AddChatUser instead.
                 invited_count = 0
                 already = 0
-                failures = []
                 missing = []
                 for user in users_to_add:
                     try:
@@ -181,16 +187,14 @@ async def invite_to_group(
                     ) as ue:
                         failures.append(f"{getattr(user, 'id', user)}: {type(ue).__name__}")
 
-                msg = (
-                    f"Successfully invited {invited_count} users to {sanitize_name(entity.title)}"
-                )
-                if already:
-                    msg += f" ({already} already a participant)"
-                if failures:
-                    msg += f" (failed: {'; '.join(failures)})"
-                if missing:
-                    msg += f" (not added: {', '.join(map(str, missing))})"
-                return msg
+            msg = f"Successfully invited {invited_count} users to {sanitize_name(entity.title)}"
+            if already:
+                msg += f" ({already} already a participant)"
+            if failures:
+                msg += f" (failed: {'; '.join(failures)})"
+            if missing:
+                msg += f" (not added: {', '.join(map(str, missing))})"
+            return msg
         except telethon.errors.rpcerrorlist.UserNotMutualContactError:
             return (
                 "Error: Cannot invite users who are not mutual contacts. "
@@ -214,6 +218,7 @@ async def invite_to_group(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("channel_lifecycle")
 async def leave_chat(chat_id: Union[int, str], account: Optional[str] = None) -> str:
     """
     Leave a group or channel by chat ID.
@@ -269,11 +274,9 @@ async def leave_chat(chat_id: Union[int, str], account: Optional[str] = None) ->
             entity_type = type(entity).__name__
             return log_and_format_error(
                 "leave_chat",
-                Exception(
-                    f"Cannot leave chat ID {chat_id} of type {entity_type}. "
-                    "This function is for groups and channels only."
-                ),
+                Exception(f"Cannot leave a chat of type {entity_type}."),
                 chat_id=chat_id,
+                user_message="Error: chat_id must be a group or channel, not a user.",
             )
 
     except Exception as e:
@@ -334,6 +337,8 @@ async def get_participants(
     try:
         cl = get_client(account)
         await ensure_connected(cl)
+        if is_chat_blocklist_enabled():
+            chat_id = await resolve_entity(chat_id, cl)
 
         # Skip the prefix without retaining it. Basic groups can ignore limit,
         # so explicitly stop once one extra participant proves a next page.
@@ -352,16 +357,7 @@ async def get_participants(
         if not participants:
             return format_tool_result([])
 
-        records = []
-        for p in participants:
-            rec = {
-                "id": p.id,
-                "name": sanitize_name(person_name(p)),
-            }
-            uname = getattr(p, "username", None)
-            if uname:
-                rec["username"] = sanitize_name(uname)
-            records.append(rec)
+        records = [_participant_record(p) for p in participants]
         result = format_tool_result(records)
 
         # Only an actual extra participant establishes another page.
@@ -382,6 +378,7 @@ async def get_participants(
     annotations=ToolAnnotations(title="Create Channel", openWorldHint=True, destructiveHint=True)
 )
 @with_account(readonly=False)
+@flood_category("channel_lifecycle")
 async def create_channel(
     title: str, about: str = "", megagroup: bool = False, account: Optional[str] = None
 ) -> str:
@@ -397,7 +394,9 @@ async def create_channel(
         result = await cl(
             functions.channels.CreateChannelRequest(title=title, about=about, megagroup=megagroup)
         )
-        return f"Channel '{sanitize_name(title)}' created with ID: {result.chats[0].id}"
+        return (
+            f"Channel '{sanitize_name(title)}' created with ID: {get_marked_id(result.chats[0])}"
+        )
     except Exception as e:
         return log_and_format_error(
             "create_channel", e, title=title, about=about, megagroup=megagroup
@@ -423,6 +422,7 @@ def _migrated_supergroup_id(chat: Any) -> Optional[int]:
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("channel_lifecycle")
 async def upgrade_group_to_supergroup(
     chat_id: Union[int, str], account: Optional[str] = None
 ) -> str:
@@ -485,6 +485,7 @@ async def upgrade_group_to_supergroup(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("admin_action")
 async def edit_chat_title(
     chat_id: Union[int, str], title: str, account: Optional[str] = None
 ) -> str:
@@ -510,6 +511,15 @@ async def edit_chat_title(
         return log_and_format_error("edit_chat_title", e, chat_id=chat_id, title=title)
 
 
+def _chat_photo_request(entity, photo):
+    """Use the resolved channel or the positive ID of a basic group."""
+    if isinstance(entity, Channel):
+        return functions.channels.EditPhotoRequest(channel=entity, photo=photo)
+    if isinstance(entity, Chat):
+        return functions.messages.EditChatPhotoRequest(chat_id=entity.id, photo=photo)
+    return None
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Edit Chat Photo", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -517,6 +527,7 @@ async def edit_chat_title(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("admin_action")
 async def edit_chat_photo(
     chat_id: Union[int, str],
     file_path: str,
@@ -538,18 +549,11 @@ async def edit_chat_photo(
 
         entity = await resolve_entity(chat_id, cl)
         uploaded_file = await cl.upload_file(str(safe_path))
-
-        if isinstance(entity, Channel):
-            # For channels/supergroups, use EditPhotoRequest with InputChatUploadedPhoto
-            input_photo = InputChatUploadedPhoto(file=uploaded_file)
-            await cl(functions.channels.EditPhotoRequest(channel=entity, photo=input_photo))
-        elif isinstance(entity, Chat):
-            # For basic groups, use EditChatPhotoRequest with InputChatUploadedPhoto
-            input_photo = InputChatUploadedPhoto(file=uploaded_file)
-            await cl(functions.messages.EditChatPhotoRequest(chat_id=entity.id, photo=input_photo))
-        else:
+        request = _chat_photo_request(entity, InputChatUploadedPhoto(file=uploaded_file))
+        if request is None:
             return f"Cannot edit photo for this entity type ({type(entity)})."
 
+        await cl(request)
         return f"Chat {chat_id} photo updated from {safe_path}."
     except Exception as e:
         return log_and_format_error("edit_chat_photo", e, chat_id=chat_id, file_path=file_path)
@@ -565,6 +569,7 @@ async def edit_chat_photo(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("admin_action")
 async def edit_chat_about(
     chat_id: Union[int, str], about: str, account: Optional[str] = None
 ) -> str:
@@ -598,6 +603,7 @@ async def edit_chat_about(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("admin_action")
 async def delete_chat_photo(chat_id: Union[int, str], account: Optional[str] = None) -> str:
     """
     Delete the photo of a chat, group, or channel.
@@ -605,21 +611,11 @@ async def delete_chat_photo(chat_id: Union[int, str], account: Optional[str] = N
     try:
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
-        if isinstance(entity, Channel):
-            # Use InputChatPhotoEmpty for channels/supergroups
-            await cl(
-                functions.channels.EditPhotoRequest(channel=entity, photo=InputChatPhotoEmpty())
-            )
-        elif isinstance(entity, Chat):
-            # Use None (or InputChatPhotoEmpty) for basic groups
-            await cl(
-                functions.messages.EditChatPhotoRequest(
-                    chat_id=entity.id, photo=InputChatPhotoEmpty()
-                )
-            )
-        else:
+        request = _chat_photo_request(entity, InputChatPhotoEmpty())
+        if request is None:
             return f"Cannot delete photo for this entity type ({type(entity)})."
 
+        await cl(request)
         return f"Chat {chat_id} photo deleted."
     except Exception as e:
         return log_and_format_error("delete_chat_photo", e, chat_id=chat_id)
@@ -632,6 +628,7 @@ async def delete_chat_photo(chat_id: Union[int, str], account: Optional[str] = N
 )
 @with_account(readonly=False)
 @validate_id("group_id", "user_id")
+@flood_category("admin_action")
 async def promote_admin(
     group_id: Union[int, str],
     user_id: Union[int, str],
@@ -723,6 +720,7 @@ async def promote_admin(
 )
 @with_account(readonly=False)
 @validate_id("group_id", "user_id")
+@flood_category("admin_action")
 async def demote_admin(
     group_id: Union[int, str], user_id: Union[int, str], account: Optional[str] = None
 ) -> str:
@@ -784,6 +782,25 @@ async def demote_admin(
         return log_and_format_error("demote_admin", e, group_id=group_id, user_id=user_id)
 
 
+def _member_ban_rights(*, restricted: bool) -> ChatBannedRights:
+    """Set or clear the same restrictions with no expiration."""
+    return ChatBannedRights(
+        until_date=None,
+        view_messages=restricted,
+        send_messages=restricted,
+        send_media=restricted,
+        send_stickers=restricted,
+        send_gifs=restricted,
+        send_games=restricted,
+        send_inline=restricted,
+        embed_links=restricted,
+        send_polls=restricted,
+        change_info=restricted,
+        invite_users=restricted,
+        pin_messages=restricted,
+    )
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Ban User", openWorldHint=True, destructiveHint=True, idempotentHint=True
@@ -791,6 +808,7 @@ async def demote_admin(
 )
 @with_account(readonly=False)
 @validate_id("chat_id", "user_id")
+@flood_category("admin_action")
 async def ban_user(
     chat_id: Union[int, str], user_id: Union[int, str], account: Optional[str] = None
 ) -> str:
@@ -811,22 +829,7 @@ async def ban_user(
             return BASIC_GROUP_NO_BANS
         user = await resolve_entity(user_id, cl)
 
-        # Create banned rights (all restrictions enabled)
-        banned_rights = ChatBannedRights(
-            until_date=None,  # Ban forever
-            view_messages=True,
-            send_messages=True,
-            send_media=True,
-            send_stickers=True,
-            send_gifs=True,
-            send_games=True,
-            send_inline=True,
-            embed_links=True,
-            send_polls=True,
-            change_info=True,
-            invite_users=True,
-            pin_messages=True,
-        )
+        banned_rights = _member_ban_rights(restricted=True)
 
         try:
             await cl(
@@ -853,6 +856,7 @@ async def ban_user(
 )
 @with_account(readonly=False)
 @validate_id("chat_id", "user_id")
+@flood_category("admin_action")
 async def unban_user(
     chat_id: Union[int, str], user_id: Union[int, str], account: Optional[str] = None
 ) -> str:
@@ -873,22 +877,7 @@ async def unban_user(
             return BASIC_GROUP_NO_BANS
         user = await resolve_entity(user_id, cl)
 
-        # Create unbanned rights (no restrictions)
-        unbanned_rights = ChatBannedRights(
-            until_date=None,
-            view_messages=False,
-            send_messages=False,
-            send_media=False,
-            send_stickers=False,
-            send_gifs=False,
-            send_games=False,
-            send_inline=False,
-            embed_links=False,
-            send_polls=False,
-            change_info=False,
-            invite_users=False,
-            pin_messages=False,
-        )
+        unbanned_rights = _member_ban_rights(restricted=False)
 
         try:
             await cl(
@@ -969,6 +958,7 @@ def _ban_not_cleared_message(error: Exception) -> str:
 )
 @with_account(readonly=False)
 @validate_id("chat_id", "user_id")
+@flood_category("admin_action")
 async def remove_user(
     chat_id: Union[int, str], user_id: Union[int, str], account: Optional[str] = None
 ) -> str:
@@ -1064,6 +1054,7 @@ async def remove_user(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("admin_action")
 async def set_default_chat_permissions(
     chat_id: Union[int, str],
     send_messages: bool = True,
@@ -1143,6 +1134,7 @@ async def set_default_chat_permissions(
 )
 @with_account(readonly=False)
 @validate_id("chat_id")
+@flood_category("admin_action")
 async def toggle_slow_mode(
     chat_id: Union[int, str], seconds: int = 0, account: Optional[str] = None
 ) -> str:
@@ -1180,9 +1172,13 @@ AdminRightsMode = Literal["replace", "patch"]
 CREATOR_SELF_EDITABLE_RIGHTS = ("anonymous",)
 
 
-def _admin_right_names() -> List[str]:
-    """Every right of the installed ChatAdminRights schema, in constructor order."""
-    return [key for key in ChatAdminRights().to_dict() if key != "_"]
+def _format_admin_rights(admin_rights) -> Dict[str, bool]:
+    """Every right in the installed ChatAdminRights schema as an explicit bool."""
+    return {
+        name: bool(getattr(admin_rights, name, False))
+        for name in ChatAdminRights().to_dict()
+        if name != "_"
+    }
 
 
 def _rank_text(rank: str) -> str:
@@ -1276,9 +1272,7 @@ async def _patch_admin_rights(
     if error:
         return error
 
-    before = {
-        name: bool(getattr(participant.admin_rights, name, False)) for name in _admin_right_names()
-    }
+    before = _format_admin_rights(participant.admin_rights)
     after = {**before, **changes}
     if not any(after.values()):
         return (
@@ -1313,6 +1307,7 @@ async def _patch_admin_rights(
 )
 @with_account(readonly=False)
 @validate_id("chat_id", "user_id")
+@flood_category("admin_action")
 async def edit_admin_rights(
     chat_id: Union[int, str],
     user_id: Union[int, str],
@@ -1439,16 +1434,7 @@ async def get_admins(chat_id: Union[int, str], account: Optional[str] = None) ->
             participants = await _basic_group_admins(cl, entity)
         else:
             participants = await cl.get_participants(entity, filter=ChannelParticipantsAdmins())
-        records = []
-        for p in participants:
-            rec = {
-                "id": p.id,
-                "name": sanitize_name(person_name(p)),
-            }
-            uname = getattr(p, "username", None)
-            if uname:
-                rec["username"] = sanitize_name(uname)
-            records.append(rec)
+        records = [_participant_record(p) for p in participants]
         return format_tool_result(records) if records else "No admins found."
     except Exception as e:
         return log_and_format_error("get_admins", e, chat_id=chat_id)
@@ -1475,12 +1461,6 @@ async def _basic_group_admins(cl, chat) -> list:
         if isinstance(p, (types.ChatParticipantCreator, types.ChatParticipantAdmin))
         and p.user_id in users
     ]
-
-
-def _format_admin_rights(admin_rights) -> dict:
-    """Every right in the installed ChatAdminRights schema as an explicit bool."""
-    right_names = [key for key in ChatAdminRights().to_dict() if key != "_"]
-    return {name: bool(getattr(admin_rights, name, False)) for name in right_names}
 
 
 def _participant_role(participant) -> str:
@@ -1572,19 +1552,27 @@ async def get_banned_users(chat_id: Union[int, str], account: Optional[str] = No
         if isinstance(entity, types.Chat):
             return "No banned users: a basic group has no ban list."
         participants = await cl.get_participants(entity, filter=ChannelParticipantsKicked(q=""))
-        records = []
-        for p in participants:
-            rec = {
-                "id": p.id,
-                "name": sanitize_name(person_name(p)),
-            }
-            uname = getattr(p, "username", None)
-            if uname:
-                rec["username"] = sanitize_name(uname)
-            records.append(rec)
+        records = [_participant_record(p) for p in participants]
         return format_tool_result(records) if records else "No banned users found."
     except Exception as e:
         return log_and_format_error("get_banned_users", e, chat_id=chat_id)
+
+
+async def _export_invite_link(cl, entity) -> str:
+    """Try both export methods and let the caller handle the final failure."""
+    try:
+        result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
+        return result.link
+    except AttributeError:
+        logger.warning("ExportChatInviteRequest not available, using alternative method")
+    except Exception:
+        logger.warning("ExportChatInviteRequest failed; trying alternative method")
+
+    try:
+        return await cl.export_chat_invite_link(entity)
+    except Exception:
+        logger.warning("export_chat_invite_link failed; trying final method")
+        raise
 
 
 @mcp.tool(
@@ -1600,27 +1588,12 @@ async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = Non
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
 
-        # Try using ExportChatInviteRequest first
         try:
-            from telethon.tl import functions
-
-            result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
-            return result.link
-        except AttributeError:
-            # If the function doesn't exist in the current Telethon version
-            logger.warning("ExportChatInviteRequest not available, using alternative method")
+            return await _export_invite_link(cl, entity)
         except Exception:
-            # If that fails, log and try alternative approach
-            logger.warning("ExportChatInviteRequest failed; trying alternative method")
+            # The last resort is specific to this tool.
+            pass
 
-        # Alternative approach using cl.export_chat_invite_link
-        try:
-            invite_link = await cl.export_chat_invite_link(entity)
-            return invite_link
-        except Exception:
-            logger.warning("export_chat_invite_link failed; trying final method")
-
-        # Last resort: Try directly fetching chat info
         try:
             if isinstance(entity, (Chat, Channel)):
                 full_chat = await cl(functions.messages.GetFullChatRequest(chat_id=entity.id))
@@ -1634,12 +1607,44 @@ async def get_invite_link(chat_id: Union[int, str], account: Optional[str] = Non
         return log_and_format_error("get_invite_link", e, chat_id=chat_id)
 
 
+def _invite_chat_result(chat, *, already_member: bool) -> str:
+    """Report invite membership without revealing blocked chat names."""
+    if is_chat_blocked(get_marked_id(chat), chat):
+        return (
+            "Already a member of this chat." if already_member else "Joined chat via invite hash."
+        )
+    chat_title = sanitize_name(getattr(chat, "title", "Unknown Chat"))
+    if already_member:
+        return f"You are already a member of this chat: {chat_title}"
+    return f"Successfully joined chat: {chat_title}"
+
+
+async def _check_chat_invite(cl, invite_hash, *, raise_on_flood_wait: bool):
+    """Check membership before joining, with the caller's flood-wait policy."""
+    try:
+        return await cl(functions.messages.CheckChatInviteRequest(hash=invite_hash))
+    except Exception as e:
+        if raise_on_flood_wait and _is_flood_wait(e):
+            raise
+        # The check can fail for a nonmember; let the join request decide.
+        return None
+
+
+async def _join_invited_chat(cl, invite_hash) -> str:
+    """Import the invite and report the joined chat when Telegram returns it."""
+    result = await cl(functions.messages.ImportChatInviteRequest(hash=invite_hash))
+    if result and hasattr(result, "chats") and result.chats:
+        return _invite_chat_result(result.chats[0], already_member=False)
+    return "Joined chat via invite hash."
+
+
 @mcp.tool(
     annotations=ToolAnnotations(
         title="Join Chat By Link", openWorldHint=True, destructiveHint=True, idempotentHint=True
     )
 )
 @with_account(readonly=False)
+@flood_category("channel_lifecycle")
 async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
     """
     Join a chat by invite link.
@@ -1655,24 +1660,11 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
         else:
             hash_part = link
 
-        # Try checking the invite before joining
-        try:
-            # Try to check invite info first (will often fail if not a member)
-            invite_info = await cl(functions.messages.CheckChatInviteRequest(hash=hash_part))
-            if hasattr(invite_info, "chat") and invite_info.chat:
-                # If we got chat info, we're already a member
-                chat_title = sanitize_name(getattr(invite_info.chat, "title", "Unknown Chat"))
-                return f"You are already a member of this chat: {chat_title}"
-        except Exception:
-            # This often fails if not a member - just continue
-            pass
+        invite_info = await _check_chat_invite(cl, hash_part, raise_on_flood_wait=True)
+        if getattr(invite_info, "chat", None):
+            return _invite_chat_result(invite_info.chat, already_member=True)
 
-        # Join the chat using the hash
-        result = await cl(functions.messages.ImportChatInviteRequest(hash=hash_part))
-        if result and hasattr(result, "chats") and result.chats:
-            chat_title = sanitize_name(getattr(result.chats[0], "title", "Unknown Chat"))
-            return f"Successfully joined chat: {chat_title}"
-        return "Joined chat via invite hash."
+        return await _join_invited_chat(cl, hash_part)
     except Exception as e:
         err_str = str(e).lower()
         if "expired" in err_str:
@@ -1689,6 +1681,7 @@ async def join_chat_by_link(link: str, account: Optional[str] = None) -> str:
 )
 @with_account(readonly=True)
 @validate_id("chat_id")
+@flood_category("admin_action")
 async def export_chat_invite(chat_id: Union[int, str], account: Optional[str] = None) -> str:
     """
     Export a chat invite link.
@@ -1697,27 +1690,7 @@ async def export_chat_invite(chat_id: Union[int, str], account: Optional[str] = 
         cl = get_client(account)
         entity = await resolve_entity(chat_id, cl)
 
-        # Try using ExportChatInviteRequest first
-        try:
-            from telethon.tl import functions
-
-            result = await cl(functions.messages.ExportChatInviteRequest(peer=entity))
-            return result.link
-        except AttributeError:
-            # If the function doesn't exist in the current Telethon version
-            logger.warning("ExportChatInviteRequest not available, using alternative method")
-        except Exception:
-            # If that fails, log and try alternative approach
-            logger.warning("ExportChatInviteRequest failed; trying alternative method")
-
-        # Alternative approach using cl.export_chat_invite_link
-        try:
-            invite_link = await cl.export_chat_invite_link(entity)
-            return invite_link
-        except Exception as e2:
-            logger.warning("export_chat_invite_link failed; trying final method")
-            return log_and_format_error("export_chat_invite", e2, chat_id=chat_id)
-
+        return await _export_invite_link(cl, entity)
     except Exception as e:
         return log_and_format_error("export_chat_invite", e, chat_id=chat_id)
 
@@ -1728,6 +1701,7 @@ async def export_chat_invite(chat_id: Union[int, str], account: Optional[str] = 
     )
 )
 @with_account(readonly=False)
+@flood_category("channel_lifecycle")
 async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
     """
     Import a chat invite by hash.
@@ -1739,33 +1713,12 @@ async def import_chat_invite(hash: str, account: Optional[str] = None) -> str:
         if hash.startswith("+"):
             hash = hash[1:]
 
-        # Try checking the invite before joining
-        try:
-            from telethon.errors import (
-                InviteHashExpiredError,
-                InviteHashInvalidError,
-                UserAlreadyParticipantError,
-                ChatAdminRequiredError,
-                UsersTooMuchError,
-            )
+        invite_info = await _check_chat_invite(cl, hash, raise_on_flood_wait=False)
+        if getattr(invite_info, "chat", None):
+            return _invite_chat_result(invite_info.chat, already_member=True)
 
-            # Try to check invite info first (will often fail if not a member)
-            invite_info = await cl(functions.messages.CheckChatInviteRequest(hash=hash))
-            if hasattr(invite_info, "chat") and invite_info.chat:
-                # If we got chat info, we're already a member
-                chat_title = sanitize_name(getattr(invite_info.chat, "title", "Unknown Chat"))
-                return f"You are already a member of this chat: {chat_title}"
-        except Exception:
-            # This often fails if not a member - just continue
-            pass
-
-        # Join the chat using the hash
         try:
-            result = await cl(functions.messages.ImportChatInviteRequest(hash=hash))
-            if result and hasattr(result, "chats") and result.chats:
-                chat_title = sanitize_name(getattr(result.chats[0], "title", "Unknown Chat"))
-                return f"Successfully joined chat: {chat_title}"
-            return "Joined chat via invite hash."
+            return await _join_invited_chat(cl, hash)
         except Exception as join_err:
             err_str = str(join_err).lower()
             if "expired" in err_str:
@@ -1800,6 +1753,8 @@ async def get_recent_actions(chat_id: Union[int, str], account: Optional[str] = 
     try:
         cl = get_client(account)
         await ensure_connected(cl)
+        if is_chat_blocklist_enabled():
+            chat_id = await resolve_entity(chat_id, cl)
         result = await cl(
             functions.channels.GetAdminLogRequest(
                 channel=chat_id,

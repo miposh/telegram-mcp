@@ -1,15 +1,17 @@
 import io
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp.server.fastmcp import Image
 from PIL import Image as PillowImage
-from telethon.tl import types
+from telethon.tl import functions, types
 
 from telegram_mcp import contact_sheet, runtime
 from telegram_mcp.photo_source import PhotoReference
-from telegram_mcp.tools import media
+from telegram_mcp.tools import media, profile
 
 
 class _Entity:
@@ -63,6 +65,74 @@ async def test_list_photos_returns_text_only_and_exposes_openable_ids(patched_me
     assert indexed["count"] == 2
     assert [photo["id"] for photo in indexed["photos"]] == [200, 100]
     assert indexed["photos"][0]["is_current"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ids", [[100, 200], []])
+async def test_user_photo_tools_read_the_same_avatar_page(monkeypatch, ids):
+    current = types.UserProfilePhoto(photo_id=200, dc_id=1)
+    user = types.User(id=7, photo=current)
+    photo_date = datetime(2026, 8, 22, tzinfo=timezone.utc)
+    photos = [SimpleNamespace(id=photo_id, date=photo_date) for photo_id in ids]
+    client = AsyncMock(return_value=SimpleNamespace(photos=photos))
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    for module in (profile, media):
+        monkeypatch.setattr(module, "get_client", lambda account=None: client)
+        monkeypatch.setattr(module, "resolve_entity", AsyncMock(return_value=user))
+
+    legacy_ids = json.loads(await profile.get_user_photos(7, limit=2))
+    indexed = json.loads(await media.list_photos(7, limit=2))
+
+    assert legacy_ids == ids
+    assert indexed["photos"] == [
+        {"id": photo_id, "date": photo_date.isoformat(), "is_current": photo_id == 200}
+        for photo_id in ids
+    ]
+    requests = [call.args[0] for call in client.await_args_list]
+    assert len(requests) == 2
+    for request in requests:
+        assert isinstance(request, functions.photos.GetUserPhotosRequest)
+        assert request.user_id is user
+        assert (request.offset, request.max_id, request.limit) == (0, 0, 2)
+
+
+@pytest.mark.asyncio
+async def test_list_channel_avatars_uses_service_message_dates_and_skips_removals(monkeypatch):
+    photo_date = datetime(2026, 8, 22, tzinfo=timezone.utc)
+    service_date = datetime(2026, 8, 23, tzinfo=timezone.utc)
+    channel = types.Channel(
+        id=9, title="Channel", photo=types.ChatPhoto(photo_id=200, dc_id=1), date=photo_date
+    )
+    messages = [
+        SimpleNamespace(action=types.MessageActionChatDeletePhoto(), date=service_date),
+        SimpleNamespace(
+            action=types.MessageActionChatEditPhoto(
+                photo=SimpleNamespace(id=200, date=photo_date)
+            ),
+            date=service_date,
+        ),
+        SimpleNamespace(
+            action=types.MessageActionChatEditPhoto(photo=SimpleNamespace(id=100, date=photo_date))
+        ),
+    ]
+    client = SimpleNamespace(get_messages=AsyncMock(return_value=messages))
+    monkeypatch.setattr(runtime, "clients", {"default": client})
+    monkeypatch.setattr(media, "get_client", lambda account=None: client)
+    monkeypatch.setattr(media, "resolve_entity", AsyncMock(return_value=channel))
+
+    indexed = json.loads(await media.list_photos(-1000000000009, limit=3))
+
+    assert indexed["photos"] == [
+        {"id": 200, "date": service_date.isoformat(), "is_current": True},
+        {"id": 100, "date": None, "is_current": False},
+    ]
+    (entity,) = client.get_messages.await_args.args
+    assert entity is channel
+    assert client.get_messages.await_count == 1
+    assert client.get_messages.await_args.kwargs["limit"] == 3
+    assert isinstance(
+        client.get_messages.await_args.kwargs["filter"], types.InputMessagesFilterChatPhotos
+    )
 
 
 @pytest.mark.asyncio
