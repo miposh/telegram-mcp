@@ -138,3 +138,22 @@ def test_oauth_authorization_code_flow_with_pkce(monkeypatch):
         token_payload["access_token"],
         "http://testserver/mcp",
     )
+
+
+def test_transport_security_allows_public_url_host_by_default(monkeypatch):
+    from types import SimpleNamespace
+    from telegram_mcp import runner
+
+    fake_mcp = SimpleNamespace(settings=SimpleNamespace(transport_security=None))
+    monkeypatch.setattr(runner, "mcp", fake_mcp)
+    monkeypatch.delenv("MCP_ALLOWED_HOSTS", raising=False)
+    monkeypatch.delenv("MCP_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.setenv("MCP_PUBLIC_URL", "https://telegram-mcp.polyana.dev")
+
+    runner._configure_transport_security()
+
+    security = fake_mcp.settings.transport_security
+    assert security.enable_dns_rebinding_protection is True
+    assert "telegram-mcp.polyana.dev" in security.allowed_hosts
+    assert "telegram-mcp.polyana.dev:*" in security.allowed_hosts
+    assert "https://telegram-mcp.polyana.dev" in security.allowed_origins

@@ -303,6 +303,7 @@ def _configure_transport_security() -> None:
     are accepted. MCP_ALLOWED_HOSTS/MCP_ALLOWED_ORIGINS replace those lists,
     e.g. when the server sits behind a reverse proxy on a public domain.
     """
+    from urllib.parse import urlparse
     from mcp.server.transport_security import TransportSecuritySettings
 
     raw_hosts = os.getenv("MCP_ALLOWED_HOSTS", "")
@@ -313,6 +314,18 @@ def _configure_transport_security() -> None:
         allowed_hosts = list(_LOCAL_ALLOWED_HOSTS)
         if not allowed_origins:
             allowed_origins = list(_LOCAL_ALLOWED_ORIGINS)
+        public_url = os.getenv("MCP_PUBLIC_URL", "").strip()
+        if public_url:
+            parsed = urlparse(public_url)
+            if parsed.netloc:
+                if parsed.netloc not in allowed_hosts:
+                    allowed_hosts.append(parsed.netloc)
+                if parsed.port is None and f"{parsed.netloc}:*" not in allowed_hosts:
+                    allowed_hosts.append(f"{parsed.netloc}:*")
+                if parsed.scheme and not raw_origins:
+                    origin = f"{parsed.scheme}://{parsed.netloc}"
+                    if origin not in allowed_origins:
+                        allowed_origins.append(origin)
 
     mcp.settings.transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
